@@ -12,7 +12,8 @@ import IDevice
 extension HeartbeatManager {
 	/// Check connection to socket/tunnel
 	/// - Returns: Tuple for connection status and error message (if any)
-	public func checkSocketConnection(timeoutInSeconds: Double = 2.0) -> (isConnected: Bool, error: String?) {
+	public func checkSocketConnection(timeoutInSeconds: Double = 2.0, port overridePort: UInt16? = nil) -> (isConnected: Bool, error: String?) {
+		let port = overridePort ?? self.port
 		let socketFD = socket(AF_INET, SOCK_STREAM, 0)
 		if socketFD == -1 {
 			return (false, "Failed to create socket")
@@ -92,6 +93,35 @@ extension HeartbeatManager {
 		}
 		
 		return pairingFile
+	}
+	
+	/// A new TCP provider for one client, from the saved pairing file. The
+	/// caller owns it and must release it with `idevice_provider_free`.
+	func makeProvider(label: String = "ZagStore-Lockdown") throws -> TcpProviderHandle {
+		guard let pairingFile = getPairing() else {
+			throw IDeviceSwiftError(message: "Missing Pairing")
+		}
+		var addr = sockaddr_in()
+		memset(&addr, 0, MemoryLayout.size(ofValue: addr))
+		addr.sin_family = sa_family_t(AF_INET)
+		addr.sin_port = CFSwapInt16HostToBig(port)
+		guard inet_pton(AF_INET, ipAddress, &addr.sin_addr) == 1 else {
+			idevice_pairing_file_free(pairingFile)
+			throw IDeviceSwiftError(message: "Invalid IP address")
+		}
+		var provider: TcpProviderHandle?
+		// The call takes ownership of the pairing file; never reuse it.
+		let result = withUnsafePointer(to: &addr) {
+			$0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+				idevice_tcp_provider_new($0, pairingFile, label, &provider)
+			}
+		}
+		if let result {
+			defer { idevice_error_free(result) }
+			throw IDeviceSwiftError(result)
+		}
+		guard let provider else { throw IDeviceSwiftError(message: "Cannot create TCP provider") }
+		return provider
 	}
 	
 	func getPairingRsd() -> RpPairingFileHandle? {

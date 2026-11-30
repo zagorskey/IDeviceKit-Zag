@@ -42,7 +42,9 @@ public class InstallationAppProxy: NSObject {
 				}
 			} else {
 				
-				let installation_proxy_connect_tcp_result = installation_proxy_connect(self._heartbeat.provider, &installproxy)
+				let provider = try self._heartbeat.makeProvider()
+				defer { idevice_provider_free(provider) }
+				let installation_proxy_connect_tcp_result = installation_proxy_connect(provider, &installproxy)
 				guard installation_proxy_connect_tcp_result == nil else {
 					throw IDeviceSwiftError(installation_proxy_connect_tcp_result)
 				}
@@ -100,7 +102,9 @@ public class InstallationAppProxy: NSObject {
 		var installproxy: InstallationProxyClientHandle?
 		
 		return try await Task.detached(priority: .userInitiated) {
-			let installation_proxy_connect_result = installation_proxy_connect(HeartbeatManager.shared.provider, &installproxy)
+			let provider = try HeartbeatManager.shared.makeProvider()
+			defer { idevice_provider_free(provider) }
+			let installation_proxy_connect_result = installation_proxy_connect(provider, &installproxy)
 			guard installation_proxy_connect_result == nil else {
 				throw IDeviceSwiftError(installation_proxy_connect_result)
 			}
@@ -141,7 +145,9 @@ extension InstallationAppProxy {
 					throw IDeviceSwiftError(springboard_services_connect_result)
 				}
 			} else {
-				let springboard_services_connect_result = springboard_services_connect(HeartbeatManager.shared.provider, &springServices)
+				let provider = try HeartbeatManager.shared.makeProvider()
+				defer { idevice_provider_free(provider) }
+				let springboard_services_connect_result = springboard_services_connect(provider, &springServices)
 				guard springboard_services_connect_result == nil else {
 					throw IDeviceSwiftError(springboard_services_connect_result)
 				}

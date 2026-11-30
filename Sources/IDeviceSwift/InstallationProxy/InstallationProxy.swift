@@ -51,6 +51,9 @@ public class InstallationProxy: Identifiable, ObservableObject {
 			}
 			
 			let heartbeat = await self._heartbeat
+			// This install's own provider; the heartbeat's may be replaced at any time.
+			let legacyProvider = heartbeat.isRsd ? nil : try heartbeat.makeProvider()
+			defer { if let legacyProvider { idevice_provider_free(legacyProvider) } }
 			
 			if heartbeat.isRsd {
 				guard let adapter = heartbeat.adapter else {
@@ -65,7 +68,7 @@ public class InstallationProxy: Identifiable, ObservableObject {
 					throw IDeviceSwiftError(message: "Cannot connect to AFC")
 				}
 			} else {
-				guard let provider = heartbeat.provider else {
+				guard let provider = legacyProvider else {
 					throw IDeviceSwiftError(message: "Cannot find TCP provider")
 				}
 				
@@ -149,7 +152,7 @@ public class InstallationProxy: Identifiable, ObservableObject {
 					throw IDeviceSwiftError(installation_proxy_connect_rsd_result)
 				}
 			} else {
-				guard let provider = heartbeat.provider else {
+				guard let provider = legacyProvider else {
 					throw IDeviceSwiftError(message: "Cannot find TCP provider")
 				}
 				let installation_proxy_connect_result = installation_proxy_connect(provider, &installproxy)
