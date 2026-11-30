@@ -140,8 +140,11 @@ public enum LegacyLockdown {
 			try check(installation_proxy_get_apps(client, "User", nil, 0, &raw, &count), .service)
 			guard let raw else { return [] }
 			let nodes = raw.bindMemory(to: plist_t?.self, capacity: count)
-			// Frees the nodes; the small outer array has no matching free.
-			defer { idevice_plist_array_free(nodes, UInt(count)) }
+			// The nodes, then the outer array (a boxed slice, so length is capacity).
+			defer {
+				idevice_plist_array_free(nodes, UInt(count))
+				idevice_outer_slice_free(raw, UInt(count))
+			}
 			return UnsafeBufferPointer(start: nodes, count: count).compactMap { node in
 				guard let node, let values = plistObject(node) as? [String: Any],
 				      let bundleID = values["CFBundleIdentifier"] as? String, !bundleID.isEmpty else { return nil }
