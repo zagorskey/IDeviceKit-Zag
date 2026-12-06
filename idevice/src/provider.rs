@@ -54,6 +54,101 @@ pub trait RsdProvider: Unpin + Send + Sync + std::fmt::Debug {
     ) -> impl std::future::Future<Output = Result<Box<dyn ReadWrite>, IdeviceError>> + Send;
 }
 
+
+#[cfg(all(feature = "tcp", target_os = "ios"))]
+async fn legacy_tunnel_connect(addr: SocketAddr) -> std::io::Result<TcpStream> {
+    use std::collections::BTreeSet;
+    use std::ffi::CStr;
+    use std::io;
+    use std::os::fd::AsRawFd;
+    use std::time::Duration;
+
+    let mut interfaces = BTreeSet::new();
+
+    unsafe {
+        let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+
+        if libc::getifaddrs(&mut head) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        let mut cursor = head;
+
+        while !cursor.is_null() {
+            let entry = &*cursor;
+            cursor = entry.ifa_next;
+
+            if entry.ifa_addr.is_null() || entry.ifa_name.is_null() {
+                continue;
+            }
+
+            if (*entry.ifa_addr).sa_family as i32 != libc::AF_INET {
+                continue;
+            }
+
+            if entry.ifa_flags & libc::IFF_UP as u32 == 0 {
+                continue;
+            }
+
+            let name = CStr::from_ptr(entry.ifa_name);
+
+            if !name.to_bytes().starts_with(b"utun") {
+                continue;
+            }
+
+            let address = &*(entry.ifa_addr as *const libc::sockaddr_in);
+            let octets = address.sin_addr.s_addr.to_ne_bytes();
+
+            if octets[0] == 10 && octets[1] == 7 {
+                let index = libc::if_nametoindex(entry.ifa_name);
+
+                if index != 0 {
+                    interfaces.insert(index);
+                }
+            }
+        }
+
+        if !head.is_null() {
+            libc::freeifaddrs(head);
+        }
+    }
+
+    if interfaces.len() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            "Legacy VPN interface is not uniquely available",
+        ));
+    }
+
+    let index = *interfaces.iter().next().unwrap();
+    let socket = tokio::net::TcpSocket::new_v4()?;
+
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_IP,
+            libc::IP_BOUND_IF,
+            &index as *const u32 as *const libc::c_void,
+            std::mem::size_of::<u32>() as libc::socklen_t,
+        )
+    };
+
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    match tokio::time::timeout(
+        Duration::from_secs(5),
+        socket.connect(addr),
+    ).await {
+        Ok(result) => result,
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Interface-bound legacy connection timed out",
+        )),
+    }
+}
+
 /// TCP-based device connection provider
 #[cfg(feature = "tcp")]
 #[derive(Debug)]
@@ -89,6 +184,19 @@ impl IdeviceProvider for TcpProvider {
                 IpAddr::V4(_) => SocketAddr::new(addr, port),
                 IpAddr::V6(ipv6) => SocketAddr::V6(SocketAddrV6::new(ipv6, port, 0, scope_id)),
             };
+            #[cfg(target_os = "ios")]
+            let stream = if addr == IpAddr::V4(
+                std::net::Ipv4Addr::new(10, 7, 0, 1)
+            ) && matches!(
+                label.as_str(),
+                "ZagStore-Lockdown" | "SS-Provider"
+            ) {
+                legacy_tunnel_connect(socket_addr).await?
+            } else {
+                TcpStream::connect(socket_addr).await?
+            };
+
+            #[cfg(not(target_os = "ios"))]
             let stream = TcpStream::connect(socket_addr).await?;
             Ok(Idevice::new(Box::new(stream), label))
         })

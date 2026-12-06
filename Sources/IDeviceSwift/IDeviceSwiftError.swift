@@ -8,7 +8,7 @@
 import Foundation
 import IDevice
 
-struct IDeviceSwiftError: Error {
+struct IDeviceSwiftError: Error, CustomStringConvertible, LocalizedError {
 	private let _message: String
 	private let _code: Int32
 	
@@ -34,5 +34,18 @@ struct IDeviceSwiftError: Error {
 	) {
 		self._message = message
 		self._code = code
+	}
+	
+	var code: Int32 { _code }
+	
+	var description: String {
+		_message.isEmpty ? "Device error \(_code)" : _message
+	}
+	
+	var errorDescription: String? { description }
+	
+	/// lockdownd no longer recognises this pairing's host.
+	var isInvalidHostID: Bool {
+		_code == -9 || _message.localizedCaseInsensitiveContains("InvalidHostID")
 	}
 }

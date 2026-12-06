@@ -96,18 +96,6 @@ impl InstallationProxyClient {
             "ClientOptions": {
                 "ApplicationType": application_type,
                 "BundleIDs":? bundle_identifiers,
-                "ReturnAttributes": [
-                    "CFBundleIdentifier",
-                    "CFBundleShortVersionString",
-                    "CFBundleVersion",
-                    "CFBundleDisplayName",
-                    "CFBundleName",
-                    "CFBundleExecutable",
-                    "MinimumOSVersion",
-                    "ApplicationType",
-                    "SignerIdentity",
-                    "TeamIdentifier",
-                ],
             }
         });
         self.idevice.send_plist(req).await?;
