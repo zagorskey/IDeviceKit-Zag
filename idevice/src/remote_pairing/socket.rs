@@ -1,12 +1,12 @@
 // Jackson Coxson
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
-use plist_macro::{plist, pretty_print_plist};
+use plist_macro::plist;
 use serde::Serialize;
 use serde_json::json;
 use std::{fmt::Debug, pin::Pin};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tracing::{debug, trace, warn};
+use tracing::{debug, warn};
 
 use crate::{
     IdeviceError, ReadWrite, RemoteXpcClient, remote_pairing::RPPAIRING_MAGIC, xpc::XPCObject,
@@ -130,10 +130,6 @@ impl<R: ReadWrite> RpPairingSocketProvider for RpPairingSocket<R> {
             self.inner.read_exact(&mut value).await?;
 
             debug!("recv_rppairing: {packet_len} json bytes");
-            trace!(
-                "recv_rppairing payload: {}",
-                String::from_utf8_lossy(&value)
-            );
 
             let value: serde_json::Value = serde_json::from_slice(&value)?;
 
@@ -181,7 +177,7 @@ impl<R: ReadWrite> RpPairingSocketProvider for RemoteXpcClient<R> {
                 "sequenceNumber": seq as u64
             }
         });
-        debug!("Sending XPC: {v:#?}");
+        debug!("Sending RemotePairing XPC envelope");
 
         Box::pin(async move {
             self.send_object(v, true).await?;
@@ -214,7 +210,7 @@ impl<R: ReadWrite> RpPairingSocketProvider for RemoteXpcClient<R> {
     ) -> Pin<Box<dyn Future<Output = Result<plist::Value, IdeviceError>> + Send + 'a>> {
         Box::pin(async move {
             let msg = self.recv_root().await?;
-            debug!("Received RemoteXPC {}", pretty_print_plist(&msg));
+            debug!("Received RemotePairing XPC envelope");
             let msg = msg.into_dictionary().and_then(|mut x| x.remove("value"));
 
             let msg = match msg {

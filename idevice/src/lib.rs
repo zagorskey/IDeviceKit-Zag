@@ -53,6 +53,7 @@ pub mod tunnel;
 #[cfg(feature = "xpc")]
 pub use xpc::RemoteXpcClient;
 
+#[allow(unused_imports)] // used by feature-gated services
 use plist_macro::{plist, pretty_print_dictionary, pretty_print_plist};
 use provider::{IdeviceProvider, RsdProvider};
 #[cfg(feature = "rustls")]
@@ -73,6 +74,9 @@ use crate::services::lockdown::LockdownClient;
 /// thread safety and debugging requirements.
 ///
 /// Tokio's TcpStream and UnixStream implement this trait.
+/// Largest length-prefixed plist accepted from a device service.
+const MAX_PLIST_FRAME: usize = 32 * 1024 * 1024;
+
 pub trait ReadWrite: AsyncRead + AsyncWrite + Unpin + Send + Sync + std::fmt::Debug {}
 
 // Blanket implementation for any compatible type
@@ -340,7 +344,7 @@ impl Idevice {
     /// Returns `IdeviceError` if serialization or transmission fails
     async fn send_plist(&mut self, message: plist::Value) -> Result<(), IdeviceError> {
         if let Some(socket) = &mut self.socket {
-            debug!("Sending plist: {}", pretty_print_plist(&message));
+            debug!("Sending plist");
 
             let buf = Vec::new();
             let mut writer = BufWriter::new(buf);
@@ -367,7 +371,7 @@ impl Idevice {
     #[allow(dead_code)]
     async fn send_bplist(&mut self, message: plist::Value) -> Result<(), IdeviceError> {
         if let Some(socket) = &mut self.socket {
-            debug!("Sending plist: {}", pretty_print_plist(&message));
+            debug!("Sending plist");
 
             let buf = Vec::new();
             let mut writer = BufWriter::new(buf);
@@ -552,7 +556,8 @@ impl Idevice {
     async fn read_plist(&mut self) -> Result<plist::Dictionary, IdeviceError> {
         let res = self.read_plist_value().await?;
         let res: plist::Dictionary = plist::from_value(&res)?;
-        debug!("Received plist: {}", pretty_print_dictionary(&res));
+        // Keys only: values can hold pairing records and other secrets.
+        debug!("Received plist with {} keys", res.len());
 
         if let Some(e) = res.get("Error") {
             let e = match e {
@@ -592,6 +597,12 @@ impl Idevice {
             let mut buf = [0u8; 4];
             socket.read_exact(&mut buf).await?;
             let len = u32::from_be_bytes(buf);
+            // Bound the allocation before trusting a device-supplied length.
+            if len as usize > MAX_PLIST_FRAME {
+                return Err(IdeviceError::UnexpectedResponse(format!(
+                    "plist frame of {len} bytes exceeds the {MAX_PLIST_FRAME}-byte limit"
+                )));
+            }
             let mut buf = vec![0; len as usize];
             socket.read_exact(&mut buf).await?;
             let res: plist::Value = plist::from_bytes(&buf)?;

@@ -382,7 +382,7 @@ impl<R: super::RpPairingSocketProvider> PairableHost<R> {
             })?;
 
         let device_tlv = tlv::deserialize_tlv8(&plaintext)?;
-        debug!("Decrypted device identity TLV: {device_tlv:#?}");
+        debug!("Pair-setup M5 decrypted ({} TLV items)", device_tlv.len());
         let peer_device = peer_device::parse_peer_device_from_tlv(&device_tlv)?;
 
         // m6

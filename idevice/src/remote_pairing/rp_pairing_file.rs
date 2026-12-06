@@ -8,7 +8,7 @@ use plist::Dictionary;
 use plist_macro::plist_to_xml_bytes;
 use rsa::rand_core::OsRng;
 use serde::de::Error;
-use tracing::{debug, warn};
+use tracing::warn;
 
 use crate::IdeviceError;
 
@@ -89,7 +89,7 @@ impl RpPairingFile {
     /// Parse from plist bytes (XML or binary).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, IdeviceError> {
         let mut p: Dictionary = plist::from_bytes(bytes)?;
-        debug!("Read dictionary for rppairingfile: {p:#?}");
+        // Never log the dictionary: it holds the Ed25519 private key.
 
         let public_key = match p
             .remove("public_key")

@@ -276,7 +276,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
             }
         };
         let data = tlv::deserialize_tlv8(&data)?;
-        debug!("Verify TLV: {data:#?}");
+        debug!("Pair-verify M4 received ({} TLV items)", data.len());
 
         // Check if the device responded with an error (which is expected for a new pairing)
         if data
@@ -457,7 +457,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
                 ));
             }
         })?;
-        debug!("Received pairingData response: {tlv:#?}");
+        debug!("Pair-setup M2 received ({} TLV items)", tlv.len());
 
         let mut salt = Vec::new();
         let mut public_key = Vec::new();
@@ -568,7 +568,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
             }
         })?;
 
-        debug!("Proof response: {response:#?}");
+        debug!("Pair-setup M4 received ({} TLV items)", response.len());
 
         let proof = match response
             .iter()
@@ -749,7 +749,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
 
         let tlv = tlv::deserialize_tlv8(&plaintext)?;
 
-        debug!("Decrypted plaintext TLV: {tlv:?}");
+        debug!("Pair-setup M6 decrypted ({} TLV items)", tlv.len());
         Ok(tlv)
     }
 
@@ -848,7 +848,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
         });
 
         let response = self.send_receive_encrypted_request(request).await?;
-        debug!("createListener response: {response:#?}");
+        debug!("createListener response received");
 
         let port = response
             .get_by("createListener")

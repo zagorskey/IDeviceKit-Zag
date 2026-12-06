@@ -223,8 +223,8 @@ fn decrypt_record(
     ct: u8,
     encrypted: &[u8],
 ) -> Result<Vec<u8>, IdeviceError> {
-    if encrypted.len() < 16 {
-        return Err(IdeviceError::InternalError("TLS record too short".into()));
+    if encrypted.len() < 32 || encrypted.len() % 16 != 0 {
+        return Err(IdeviceError::InternalError("TLS record length is invalid".into()));
     }
 
     let iv = &encrypted[..16];
@@ -253,13 +253,20 @@ fn decrypt_record(
         }
     };
 
-    if decrypted.is_empty() {
-        return Err(IdeviceError::InternalError("Empty decrypted data".into()));
-    }
-
-    // Remove PKCS#7 padding: last byte is pad_value, remove (pad_value+1) bytes
-    let pad_value = *decrypted.last().unwrap() as usize;
-    let content_len = decrypted.len() - (pad_value + 1);
+    // TLS CBC padding: the last byte is the pad value and every padding byte
+    // repeats it. Malformed padding is a decryption failure, never a panic.
+    let pad_value = *decrypted
+        .last()
+        .ok_or_else(|| IdeviceError::InternalError("Empty decrypted data".into()))?
+        as usize;
+    let content_len = decrypted
+        .len()
+        .checked_sub(pad_value + 1)
+        .ok_or_else(|| IdeviceError::InternalError("TLS record padding is invalid".into()))?;
+    let padding_ok = constant_time_eq(
+        &decrypted[content_len..],
+        &vec![pad_value as u8; pad_value + 1],
+    );
     let mac_len = keys.suite.mac_key_len();
     if content_len < mac_len {
         return Err(IdeviceError::InternalError(
@@ -271,13 +278,21 @@ fn decrypt_record(
     let received_mac = &decrypted[content_len - mac_len..content_len];
 
     let expected_mac = compute_mac(mac_key, seq, ct, plaintext, keys.suite);
-    if received_mac != expected_mac.as_slice() {
+    if !(constant_time_eq(received_mac, &expected_mac) & padding_ok) {
         return Err(IdeviceError::InternalError(
             "TLS MAC verification failed".into(),
         ));
     }
 
     Ok(plaintext.to_vec())
+}
+
+/// Compares secrets without an early exit on the first differing byte.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 fn finished_verify_data(
@@ -464,8 +479,10 @@ pub async fn tls_psk_handshake<S: AsyncRead + AsyncWrite + Unpin + Send>(
     stream.flush().await?;
     debug!("Sent encrypted Finished");
 
-    // 7. Read server ChangeCipherSpec + Finished
+    // 7. Read server ChangeCipherSpec + Finished. The Finished message proves
+    // the server holds the PSK and saw the same handshake; a wrong one aborts.
     let mut server_seq: u64 = 0;
+    let mut server_ccs = false;
     loop {
         let (ct, payload) = read_record(&mut stream).await?;
         if ct == 21 {
@@ -476,26 +493,30 @@ pub async fn tls_psk_handshake<S: AsyncRead + AsyncWrite + Unpin + Send>(
             )));
         }
         match ct {
-            CT_CHANGE_CIPHER_SPEC => {
+            CT_CHANGE_CIPHER_SPEC if !server_ccs && payload == [0x01] => {
                 debug!("Got server ChangeCipherSpec");
+                server_ccs = true;
             }
-            CT_APPLICATION_DATA | CT_HANDSHAKE => {
+            CT_HANDSHAKE if server_ccs => {
                 let plaintext = decrypt_record(&keys, true, server_seq, CT_HANDSHAKE, &payload)?;
                 server_seq += 1;
-
-                if plaintext.len() >= 4 && plaintext[0] == HS_FINISHED {
-                    let server_vd =
-                        finished_verify_data(&master, b"server finished", &transcript, suite);
-                    if plaintext[4..] == server_vd {
-                        debug!("Server Finished verified!");
-                    } else {
-                        debug!("Server Finished verify_data mismatch (continuing anyway)");
-                    }
-                    break;
+                let server_vd =
+                    finished_verify_data(&master, b"server finished", &transcript, suite);
+                if plaintext.len() != 16
+                    || plaintext[..4] != [HS_FINISHED, 0x00, 0x00, 0x0C]
+                    || !constant_time_eq(&plaintext[4..], &server_vd)
+                {
+                    return Err(IdeviceError::InternalError(
+                        "TLS server Finished verification failed".into(),
+                    ));
                 }
+                debug!("Server Finished verified");
+                break;
             }
             _ => {
-                debug!("Unexpected record type {ct} during handshake");
+                return Err(IdeviceError::InternalError(format!(
+                    "Unexpected TLS record type {ct} while waiting for server Finished"
+                )));
             }
         }
     }
@@ -716,5 +737,116 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> AsyncWrite for TlsPskStrea
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::DuplexStream;
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Fault {
+        None,
+        CorruptFinished,
+        SkipChangeCipherSpec,
+    }
+
+    /// A minimal TLS 1.2 PSK server built from this module's primitives.
+    async fn server(mut s: DuplexStream, psk: Vec<u8>, fault: Fault) {
+        let suite = CipherSuite::Aes256CbcSha384;
+        let Ok((_, hello)) = read_record(&mut s).await else { return };
+        let client_random: [u8; 32] = hello[6..38].try_into().unwrap();
+        let server_random = [7u8; 32];
+        let mut transcript = hello.clone();
+        let mut body = TLS_12.to_vec();
+        body.extend_from_slice(&server_random);
+        body.push(0);
+        body.extend_from_slice(&[0x00, 0xAF, 0x00]);
+        let mut flight = make_handshake(HS_SERVER_HELLO, &body);
+        flight.extend(make_handshake(HS_SERVER_HELLO_DONE, &[]));
+        transcript.extend_from_slice(&flight);
+        s.write_all(&make_record(CT_HANDSHAKE, &flight)).await.unwrap();
+
+        let master = derive_master_secret(&psk, &client_random, &server_random, suite);
+        let keys = derive_key_block(&master, &client_random, &server_random, suite);
+        let Ok((_, cke)) = read_record(&mut s).await else { return };
+        transcript.extend_from_slice(&cke);
+        let Ok(_) = read_record(&mut s).await else { return };
+        let Ok((_, sealed)) = read_record(&mut s).await else { return };
+        let Ok(finished) = decrypt_record(&keys, false, 0, CT_HANDSHAKE, &sealed) else { return };
+        transcript.extend_from_slice(&finished);
+
+        let mut vd = finished_verify_data(&master, b"server finished", &transcript, suite);
+        if fault == Fault::CorruptFinished {
+            vd[0] ^= 1;
+        }
+        let server_keys = KeyBlock {
+            client_mac_key: keys.server_mac_key.clone(),
+            client_write_key: keys.server_write_key.clone(),
+            server_mac_key: keys.client_mac_key.clone(),
+            server_write_key: keys.client_write_key.clone(),
+            suite,
+        };
+        if fault != Fault::SkipChangeCipherSpec {
+            s.write_all(&make_record(CT_CHANGE_CIPHER_SPEC, &[1])).await.unwrap();
+        }
+        let sealed = encrypt_record(&server_keys, 0, CT_HANDSHAKE, &make_handshake(HS_FINISHED, &vd));
+        let _ = s.write_all(&make_record(CT_HANDSHAKE, &sealed)).await;
+    }
+
+    async fn handshake(client_psk: &[u8], server_psk: &[u8], fault: Fault) -> Result<(), IdeviceError> {
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let srv = tokio::spawn(server(b, server_psk.to_vec(), fault));
+        let result = tls_psk_handshake(a, client_psk).await.map(|_| ());
+        let _ = srv.await;
+        result
+    }
+
+    #[tokio::test]
+    async fn valid_server_finished_is_accepted() {
+        handshake(&[1; 32], &[1; 32], Fault::None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn invalid_server_finished_is_rejected() {
+        let error = handshake(&[1; 32], &[1; 32], Fault::CorruptFinished).await.unwrap_err();
+        assert!(error.to_string().contains("Finished") || format!("{error:?}").contains("Finished"));
+    }
+
+    #[tokio::test]
+    async fn finished_without_change_cipher_spec_is_rejected() {
+        assert!(handshake(&[1; 32], &[1; 32], Fault::SkipChangeCipherSpec).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn wrong_psk_is_rejected() {
+        assert!(handshake(&[1; 32], &[2; 32], Fault::None).await.is_err());
+    }
+
+    #[test]
+    fn hostile_records_fail_without_panicking() {
+        let suite = CipherSuite::Aes256CbcSha384;
+        let keys = derive_key_block(&[3; 48], &[1; 32], &[2; 32], suite);
+        for len in [0usize, 15, 16, 31, 33, 48, 64, 96] {
+            for seed in 0..32u8 {
+                let record: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)).collect();
+                assert!(decrypt_record(&keys, true, 0, CT_HANDSHAKE, &record).is_err());
+            }
+        }
+        // A valid record still decrypts, and a flipped byte does not.
+        let server_keys = KeyBlock {
+            client_mac_key: keys.server_mac_key.clone(),
+            client_write_key: keys.server_write_key.clone(),
+            server_mac_key: keys.client_mac_key.clone(),
+            server_write_key: keys.client_write_key.clone(),
+            suite,
+        };
+        let mut sealed = encrypt_record(&server_keys, 5, CT_APPLICATION_DATA, b"hello");
+        assert_eq!(decrypt_record(&keys, true, 5, CT_APPLICATION_DATA, &sealed).unwrap(), b"hello");
+        assert!(decrypt_record(&keys, true, 6, CT_APPLICATION_DATA, &sealed).is_err());
+        let last = sealed.len() - 1;
+        sealed[last] ^= 0x40;
+        assert!(decrypt_record(&keys, true, 5, CT_APPLICATION_DATA, &sealed).is_err());
     }
 }
